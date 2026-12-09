@@ -46,7 +46,7 @@ process.env.TEST_MODE = '1';
 const { findBestConsecutiveWindow, planSellSlots, isNightWindowActive, isPhase3PastEnd, dayChargeStopMode, dayShouldCharge,
         deriveDayStopTime, computeReserveFloorPct, shouldFetchLive, needsDayCleanup, EXPORT_KWH_PER_SLOT,
         isDeviceActive, detectDuplicateSites, deviceMayControlPowerwall, DEVICE_STALE_MS,
-        carResumeLimit, shouldCaptureCarLimit, shouldSkipExportForLowCar, estimateDayRevenue }
+        carResumeLimit, shouldCaptureCarLimit, shouldSkipExportForLowCar, estimateDayRevenue, carStopRestoreMode }
   = require('./netlify/functions/arb-tick')._test;
 
 // ── Mock @netlify/blobs for arb-api.js ────────────────────────────────────────
@@ -1123,6 +1123,37 @@ test('estimateDayRevenue — arb slot ignores estKwh and uses a full export slot
 test('estimateDayRevenue — empty / nullish slot list is £0', () => {
   assertEqual(estimateDayRevenue([], EFF, SLOT), 0);
   assertEqual(estimateDayRevenue(null, EFF, SLOT), 0);
+});
+
+// ── carStopRestoreMode — reserve handed back when the car finishes charging ─────
+// Regression: 9 Dec 2026. Car finished at 04:57 during Phase 4 (fully-charged standby
+// until 05:30). The car-stop handler treated Phase 4 as idle and dropped the battery to
+// self_consumption/0, so it discharged to power the house BEFORE the 05:30 peak instead
+// of holding full. Phase 4 must stay at autonomous/100 like Phase 3.
+test('carStopRestoreMode — Phase 4 standby holds autonomous/100 (does NOT discharge before peak)', () => {
+  const r = carStopRestoreMode({ phase: 4 }, 20);
+  assertEqual(r.mode, 'autonomous', 'Phase 4 must stay autonomous, not self_consumption');
+  assertEqual(r.reserve, 100, 'Phase 4 must hold reserve 100 until peak');
+});
+test('carStopRestoreMode — Phase 3 recharge holds autonomous/100', () => {
+  const r = carStopRestoreMode({ phase: 3 }, 20);
+  assertEqual(r.mode, 'autonomous');
+  assertEqual(r.reserve, 100);
+});
+test('carStopRestoreMode — Phase 1 restores autonomous at its own reserve floor', () => {
+  const r = carStopRestoreMode({ phase: 1 }, 35);
+  assertEqual(r.mode, 'autonomous');
+  assertEqual(r.reserve, 35, 'Phase 1 keeps its configured charge reserve');
+});
+test('carStopRestoreMode — Day charge holds autonomous/100', () => {
+  const r = carStopRestoreMode({ phase: 0, dayCharging: true }, 20);
+  assertEqual(r.mode, 'autonomous');
+  assertEqual(r.reserve, 100);
+});
+test('carStopRestoreMode — genuinely idle restores self_consumption/0 (never autonomous)', () => {
+  const r = carStopRestoreMode({ phase: 0, dayCharging: false }, 20);
+  assertEqual(r.mode, 'self_consumption', 'idle must never go autonomous — 14 Oct evening-peak self-export');
+  assertEqual(r.reserve, 0);
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
