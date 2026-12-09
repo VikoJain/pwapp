@@ -100,6 +100,21 @@ async function setMode(token, apiBase, siteId, mode, reserve) {
   await teslaPost(token, apiBase, `/api/1/energy_sites/${siteId}/backup`, { backup_reserve_percent: reserve });
 }
 
+// When the car stops charging, work out what mode/reserve to hand the battery back to.
+// Phases 1/3/4 and Day charge are all "hold the battery" states → autonomous with their
+// reserve. Phase 4 is the fully-charged standby window before peak: it MUST stay at
+// autonomous/100, otherwise dropping to self_consumption/0 discharges the battery to power
+// the house before 05:30 and leaves it short when the peak export window opens.
+// Everything else is genuinely idle → self_consumption/0 (never autonomous, which is Tesla
+// Time-Based Control and would self-export at the evening peak — the 14 Oct failure mode).
+function carStopRestoreMode(state, phase1Reserve) {
+  if (state.phase === 3 || state.phase === 4 || state.phase === 1 || state.dayCharging) {
+    const reserve = (state.phase === 3 || state.phase === 4) ? 100 : state.phase === 1 ? phase1Reserve : 100;
+    return { mode: 'autonomous', reserve };
+  }
+  return { mode: 'self_consumption', reserve: 0 };
+}
+
 async function setExport(token, apiBase, siteId, enable) {
   return teslaPost(token, apiBase, `/api/1/energy_sites/${siteId}/grid_import_export`, {
     disallow_charge_from_grid_with_solar_installed: false,
@@ -1043,16 +1058,8 @@ async function runCarSync(state, store, tokenData, settings, deviceId, phase1Res
     if (state.carSyncActive) {
       state.carSyncRecentStop = Date.now();
       try {
-        if (state.phase === 3 || state.phase === 1 || state.dayCharging) {
-          // Mid-cycle: hand back to the active Night/Day phase in autonomous with its reserve.
-          const reserveToRestore = state.phase === 3 ? 100 : state.phase === 1 ? phase1Reserve : 100;
-          await setMode(access, apiBase, siteId, 'autonomous', reserveToRestore);
-        } else {
-          // Idle (no active cycle, no Day charge): restore the app's TRUE idle mode, NOT autonomous.
-          // autonomous is Tesla Time-Based Control and will self-export the battery at the evening
-          // peak — the 14 Oct failure mode. self_consumption just powers the house, never exports.
-          await setMode(access, apiBase, siteId, 'self_consumption', 0);
-        }
+        const restore = carStopRestoreMode(state, phase1Reserve);
+        await setMode(access, apiBase, siteId, restore.mode, restore.reserve);
         state.carSyncActive = false;
 
         if (state.carSyncPausedExport) {
@@ -1089,6 +1096,9 @@ async function runCarSync(state, store, tokenData, settings, deviceId, phase1Res
         } else if (state.phase === 3) {
           log(state, 'Car sync: car stopped — Phase 3 active, reserve kept at 100%');
           await sendPush(store, deviceId, 'Car finished charging', 'Battery recharge continuing');
+        } else if (state.phase === 4) {
+          log(state, 'Car sync: car stopped — Phase 4 standby, reserve kept at 100% until ' + fmt2(arbSettings.endHour || 5) + ':' + fmt2(arbSettings.endMinute || 30));
+          await sendPush(store, deviceId, 'Car finished charging', 'Battery held full until ' + fmt2(arbSettings.endHour || 5) + ':' + fmt2(arbSettings.endMinute || 30));
         } else if (state.dayCharging) {
           log(state, 'Car sync: car stopped — Day charge active, reserve kept at 100%');
           await sendPush(store, deviceId, 'Car finished charging', 'Battery continuing to charge for export');
@@ -1570,6 +1580,7 @@ if (process.env.TEST_MODE === '1') {
     detectDuplicateSites,
     deviceMayControlPowerwall,
     carResumeLimit,
+    carStopRestoreMode,
     estimateDayRevenue,
     shouldCaptureCarLimit,
     shouldSkipExportForLowCar,
