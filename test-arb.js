@@ -44,7 +44,7 @@ async function runAll() {
 // ── Load arb-tick.js test exports ─────────────────────────────────────────────
 process.env.TEST_MODE = '1';
 const { findBestConsecutiveWindow, planSellSlots, isNightWindowActive, isPhase3PastEnd, dayChargeStopMode, dayShouldCharge,
-        deriveDayStopTime, computeReserveFloorPct, shouldFetchLive, needsDayCleanup, EXPORT_KWH_PER_SLOT, FLOOR_HEADROOM,
+        deriveDayStopTime, computeReserveFloorPct, shouldFetchLive, needsDayCleanup, EXPORT_KWH_PER_SLOT, FLOOR_HEADROOM, parseAgreementsForTariffs,
         isDeviceActive, detectDuplicateSites, deviceMayControlPowerwall, DEVICE_STALE_MS,
         carResumeLimit, shouldCaptureCarLimit, shouldSkipExportForLowCar, estimateDayRevenue, carStopRestoreMode }
   = require('./netlify/functions/arb-tick')._test;
@@ -598,6 +598,61 @@ test('winter headroom bumped to 1.4 so heavier evening loads still reach 23:30',
   const now = computeReserveFloorPct({ minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.5, isManualFloor: false });
   const old = computeReserveFloorPct({ minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.5, isManualFloor: false, headroom: 1.25 });
   assert(now > old, 'new default headroom reserves more than the old 1.25: ' + now + ' vs ' + old);
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+console.log('\n── 2i. Automatic tariff re-detection from the Octopus account [24 Dec] ─────────');
+
+// The backend re-reads the account once a day and updates the stored tariff codes, so a tariff
+// change is picked up without pressing "Re-detect". parseAgreementsForTariffs must behave IDENTICALLY
+// to lookupOctopusTariff() in index.html.
+const NOW_ISO = '2026-12-24T12:00:00Z';
+const acct = (agreements) => ({ properties: [{ electricity_meter_points: [{ agreements }] }] });
+
+test('picks the current import + export codes and derives product codes', () => {
+  const r = parseAgreementsForTariffs(acct([
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', valid_from: '2025-08-29T00:00:00Z', valid_to: null },
+    { tariff_code: 'E-1R-OUTGOING-AGILE-19-05-13-H', valid_from: '2025-08-29T00:00:00Z', valid_to: null }
+  ]), NOW_ISO);
+  assertEqual(r.importTariff, 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', 'import tariff code');
+  assertEqual(r.importProduct, 'IOG-SMB-FIX-12M-25-08-29', 'import product (region+meter stripped)');
+  assertEqual(r.exportTariff, 'E-1R-OUTGOING-AGILE-19-05-13-H', 'export tariff code');
+  assertEqual(r.exportProduct, 'OUTGOING-AGILE-19-05-13', 'export product');
+});
+
+test('skips expired agreements (valid_to in the past)', () => {
+  const r = parseAgreementsForTariffs(acct([
+    { tariff_code: 'E-1R-OLD-GO-H', valid_from: '2024-01-01T00:00:00Z', valid_to: '2026-06-01T00:00:00Z' },
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', valid_from: '2026-06-01T00:00:00Z', valid_to: null }
+  ]), NOW_ISO);
+  assertEqual(r.importTariff, 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', 'ignores the expired OLD-GO, takes the live IOG');
+});
+
+test('during a pending switch keeps the OLD code until it actually expires [first non-expired]', () => {
+  // Account lists the current agreement (expiring in the future) AND the new one (starts in the future).
+  // Both are non-expired, so "first" wins — the old codes hold until the old agreement's valid_to passes,
+  // which is correct because the new tariff's rates only apply from its start. Matches the UI exactly.
+  const r = parseAgreementsForTariffs(acct([
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', valid_from: '2025-08-29T00:00:00Z', valid_to: '2027-01-15T00:00:00Z' },
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-27-01-15-H', valid_from: '2027-01-15T00:00:00Z', valid_to: null }
+  ]), NOW_ISO);
+  assertEqual(r.importTariff, 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', 'holds the current tariff until the switch date');
+});
+
+test('after the old agreement expires, the new tariff is picked up', () => {
+  const r = parseAgreementsForTariffs(acct([
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-25-08-29-H', valid_from: '2025-08-29T00:00:00Z', valid_to: '2026-12-01T00:00:00Z' },
+    { tariff_code: 'E-1R-IOG-SMB-FIX-12M-27-01-15-H', valid_from: '2026-12-01T00:00:00Z', valid_to: null }
+  ]), NOW_ISO);
+  assertEqual(r.importTariff, 'E-1R-IOG-SMB-FIX-12M-27-01-15-H', 'new tariff active once the old one expired');
+});
+
+test('no agreements / empty account returns nulls (no crash)', () => {
+  const r = parseAgreementsForTariffs({ properties: [] }, NOW_ISO);
+  assertEqual(r.importTariff, null);
+  assertEqual(r.exportTariff, null);
+  const r2 = parseAgreementsForTariffs(null, NOW_ISO);
+  assertEqual(r2.importTariff, null, 'null account data does not throw');
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
