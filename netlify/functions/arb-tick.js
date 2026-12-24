@@ -223,6 +223,75 @@ async function fetchImportEndpointRate(settings, endpoint) {
   return null;
 }
 
+// PURE — picks the current import + export tariff codes from an Octopus /accounts/ response.
+// Mirrors lookupOctopusTariff() in index.html EXACTLY so the backend auto-detect and the manual
+// "Re-detect tariff" button can never diverge: skip expired agreements (valid_to in the past), take
+// the first OUTGOING code as export and the first non-OUTGOING as import, and strip the region/meter
+// prefix+suffix to derive the product code. During a pending switch the account lists both the old
+// (valid_to in the future) and new agreement; "first non-expired" keeps the old codes until the old
+// agreement actually expires, which is correct — the new tariff's rates only apply from its start.
+function parseAgreementsForTariffs(accountData, nowIso) {
+  const deriveProduct = code => code.replace(/^[A-Z]-\dR-/, '').replace(/-[A-Z]$/, '');
+  let exportTariff = null, importTariff = null;
+  for (const property of (accountData && accountData.properties) || []) {
+    for (const mp of property.electricity_meter_points || []) {
+      for (const agreement of mp.agreements || []) {
+        if (!agreement.tariff_code || (agreement.valid_to && agreement.valid_to < nowIso)) continue;
+        if (agreement.tariff_code.includes('OUTGOING')) {
+          if (!exportTariff) exportTariff = agreement.tariff_code;
+        } else {
+          if (!importTariff) importTariff = agreement.tariff_code;
+        }
+      }
+    }
+  }
+  return {
+    exportTariff, exportProduct: exportTariff ? deriveProduct(exportTariff) : null,
+    importTariff, importProduct: importTariff ? deriveProduct(importTariff) : null
+  };
+}
+
+// Auto-refresh the stored tariff codes from the user's Octopus account, so a tariff change is picked
+// up without them having to press Settings › Re-detect. Throttled to once a day (lastTariffCheck in
+// the oct_settings blob) — one Octopus /accounts/ call per device per day. Octopus's account API is
+// free and unmetered, so this has ZERO impact on the Tesla bill. Self-contained: reads and writes
+// oct_settings directly, so the update persists regardless of the device's mode/early-returns.
+const TARIFF_CHECK_MS = 24 * 60 * 60 * 1000;
+async function autoDetectTariff(store, deviceId, state) {
+  try {
+    const settings = JSON.parse(await store.get('oct_settings_' + deviceId) || 'null');
+    if (!settings || !settings.octKey || !settings.octAccount) return; // not connected to Octopus
+    const now = Date.now();
+    if (settings.lastTariffCheck && now - settings.lastTariffCheck < TARIFF_CHECK_MS) return; // once/day
+    const authHeader = 'Basic ' + Buffer.from(settings.octKey + ':').toString('base64');
+    const path = '/v1/accounts/' + encodeURIComponent(settings.octAccount) + '/';
+    const res = await makeRequest({ hostname: 'api.octopus.energy', path, method: 'GET', headers: { 'Authorization': authHeader } }, null);
+    const data = JSON.parse(res.body);
+    const detected = parseAgreementsForTariffs(data, new Date().toISOString());
+    const updated = { ...settings, lastTariffCheck: now }; // stamp even on no-change so we don't re-hit next tick
+    let importChanged = false, exportChanged = false;
+    if (detected.importTariff && detected.importTariff !== settings.octImportTariff) {
+      updated.octImportTariff = detected.importTariff;
+      updated.octImportProduct = detected.importProduct;
+      updated.offPeakRate = null; // force getGoOffPeakRate to re-fetch the new tariff's night rate
+      importChanged = true;
+    }
+    if (detected.exportTariff && detected.exportTariff !== settings.octTariff) {
+      updated.octTariff = detected.exportTariff;
+      updated.octProduct = detected.exportProduct;
+      exportChanged = true;
+    }
+    await store.set('oct_settings_' + deviceId, JSON.stringify(updated));
+    if ((importChanged || exportChanged) && state) {
+      const parts = [];
+      if (importChanged) parts.push('import → ' + detected.importTariff);
+      if (exportChanged) parts.push('export → ' + detected.exportTariff);
+      log(state, 'Tariff auto-updated (' + parts.join(', ') + '). Costs use the new rate automatically. If your cheap-rate hours changed, check Settings › Tariff tab.');
+      state.dayRatesCacheDay = null; // rebuild the Day strategy today with the new import rate
+    }
+  } catch (e) { /* network/parse errors are non-fatal — retry tomorrow */ }
+}
+
 async function wakeVehicle(token, apiBase, vehicleId) { return teslaPost(token, apiBase, `/api/1/vehicles/${vehicleId}/wake_up`, {}); }
 async function getVehicleState(token, apiBase, vehicleId) { const d = await teslaGet(token, apiBase, `/api/1/vehicles/${vehicleId}`); return d.response?.state || 'unknown'; }
 async function getVehicleChargeState(token, apiBase, vehicleId) {
@@ -1129,6 +1198,11 @@ async function processUser(store, deviceId) {
 
   let tokenData = JSON.parse(await store.get('token_' + deviceId) || 'null');
   if (!tokenData) return;
+
+  // Keep the stored tariff codes in step with the user's Octopus account (once a day, free API).
+  // Writes oct_settings itself; any log line persists via the state save at the end of the tick.
+  await autoDetectTariff(store, deviceId, state);
+
   const carSyncSettings = JSON.parse(await store.get('car_sync_settings_' + deviceId) || 'null');
   const carSyncEnabled = !!(carSyncSettings && carSyncSettings.enabled && tokenData.vehicleId);
 
@@ -1599,6 +1673,7 @@ if (process.env.TEST_MODE === '1') {
     DEVICE_STALE_MS,
     EXPORT_KWH_PER_SLOT,
     FLOOR_HEADROOM,
+    parseAgreementsForTariffs,
 
     // Night cycle window trigger logic
     isNightWindowActive: function(nowMins, startHour, startMinute, endHour, endMinute) {
