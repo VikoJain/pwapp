@@ -310,8 +310,11 @@ function deriveDayStopTime(octSettings, ds) {
 // Reserve floor: the minimum battery % to hold back so the house can run until the tariff
 // off-peak start (when the cheap overnight charge takes over). Away/adaptive mode reserves
 // (hours until off-peak × measured house load × safety headroom); manual mode uses the user's
-// fixed floor. FLOOR_HEADROOM guards against the measured load under-estimating the evening.
-const FLOOR_HEADROOM = 1.25;
+// fixed floor. FLOOR_HEADROOM guards against the measured load under-estimating the evening —
+// bumped 1.25→1.4 (Dec 2026) because evening heating on winter away-days draws more than the
+// daytime-measured average, emptying the battery before 23:30. Reserving a little more loses a
+// touch of export but avoids re-importing at the ~27p day rate (worth more than the ~21p peak).
+const FLOOR_HEADROOM = 1.4;
 
 // Powerwall grid-export (discharge) power. A PW3 / 2×PW2 install dumps to grid at ~10 kW, i.e.
 // ~5 kWh per 30-min slot — NOT the 5 kW / 2.5 kWh a single PW2 does. Getting this right matters:
@@ -909,7 +912,16 @@ async function runDayMode(state, store, tokenData, currentPctRaw, h, m, deviceId
 
   if (shouldExport && !state.dayExporting) {
     try {
-      await setMode(access, apiBase, siteId, 'autonomous', 0);
+      // Hand the forecast floor to the Powerwall itself as its backup reserve so the HARDWARE stops
+      // exporting at the floor, not us. The software gate (pctInt > reserveFloorPct) only re-checks
+      // when a cron tick happens to run, and Netlify's scheduled functions are best-effort — a ~12-min
+      // gap at ~10kW discharge overshoots the floor by ~13% (23 Dec: floor 16%, sold down to 10%).
+      // Setting the reserve here caps the discharge regardless of tick timing, at zero extra API cost
+      // (a command, not a billed live_status read). On stop we revert to self_consumption/0 (below),
+      // so the house still runs the reserved charge down on cheap stored energy to 23:30 — we never
+      // hold the floor by importing from the grid. Applies to BOTH Away (adaptive floor) and At-home
+      // (manual floor), since both overshoot the same way.
+      await setMode(access, apiBase, siteId, 'autonomous', reserveFloorPct);
       await setExport(access, apiBase, siteId, true);
       state.dayExporting = true;
       // Tag the export with its slot type so cost can be attributed correctly on stop
@@ -1586,6 +1598,7 @@ if (process.env.TEST_MODE === '1') {
     shouldSkipExportForLowCar,
     DEVICE_STALE_MS,
     EXPORT_KWH_PER_SLOT,
+    FLOOR_HEADROOM,
 
     // Night cycle window trigger logic
     isNightWindowActive: function(nowMins, startHour, startMinute, endHour, endMinute) {
