@@ -44,7 +44,7 @@ async function runAll() {
 // ── Load arb-tick.js test exports ─────────────────────────────────────────────
 process.env.TEST_MODE = '1';
 const { findBestConsecutiveWindow, planSellSlots, isNightWindowActive, isPhase3PastEnd, dayChargeStopMode, dayShouldCharge,
-        deriveDayStopTime, computeReserveFloorPct, shouldFetchLive, needsDayCleanup, EXPORT_KWH_PER_SLOT,
+        deriveDayStopTime, computeReserveFloorPct, shouldFetchLive, needsDayCleanup, EXPORT_KWH_PER_SLOT, FLOOR_HEADROOM,
         isDeviceActive, detectDuplicateSites, deviceMayControlPowerwall, DEVICE_STALE_MS,
         carResumeLimit, shouldCaptureCarLimit, shouldSkipExportForLowCar, estimateDayRevenue, carStopRestoreMode }
   = require('./netlify/functions/arb-tick')._test;
@@ -561,6 +561,43 @@ test('midday re-plan still suppresses when the load genuinely IS heavy (battery 
     offPeakStartMins: 23 * 60 + 30, minSellRate: 6.1, importRate: 27.4
   });
   assertEqual(result.length, 0, 'heavy load drains to the floor → guard stays on → 26.5p < 30.4p → nothing');
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+console.log('\n── 2h. Export floor is hardware-enforced via backup reserve [REGRESSION: 23 Dec overshoot] ─');
+
+// 23 Dec (away day): the sell opened at 18:00 with the battery at 23% and an adaptive floor of 16%,
+// but the next cron tick didn't land for ~12 min (Netlify scheduled functions are best-effort), so
+// at ~10kW the Powerwall dumped straight through the floor to 10% before anything stopped it. The fix
+// commands the Powerwall's own backup reserve = the forecast floor at export start, so the hardware
+// caps the discharge at the floor no matter when the next tick runs. These tests pin the floor VALUE
+// we now hand to the Powerwall (computeReserveFloorPct), for both Away (adaptive) and At-home (manual).
+
+test('away/adaptive floor at the 23 Dec inputs reserves enough to hold to 23:30 [REGRESSION: 23 Dec]', () => {
+  // 18:00, off-peak start 23:30 (5.5h), measured house load 0.3 kWh/hr.
+  // (5.5 × 0.3 × 1.4) ÷ 13.5 × 100 ≈ 17% → the reserve the Powerwall is told to hold during export.
+  const floor = computeReserveFloorPct({
+    minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.3, isManualFloor: false
+  });
+  assert(floor >= 15, 'away floor must be a real reserve (~17%), not 0 — so the Powerwall caps export there: got ' + floor);
+  // House need 18:00→23:30 at 0.3 kWh/hr = 1.65 kWh ≈ 12%. The floor must cover it (with headroom).
+  assert(floor >= 12, 'floor must cover the actual house drain to 23:30 (~12%): got ' + floor);
+});
+
+test('at-home/manual floor is handed to the Powerwall verbatim during export [REGRESSION: 23 Dec]', () => {
+  // At-home overshoots the same way — the manual floor must also become the hardware reserve, not 0.
+  const floor = computeReserveFloorPct({
+    minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.3, isManualFloor: true, manualFloorPct: 40
+  });
+  assertEqual(floor, 40, 'manual mode hands the user floor straight to the Powerwall reserve');
+});
+
+test('winter headroom bumped to 1.4 so heavier evening loads still reach 23:30', () => {
+  assert(FLOOR_HEADROOM >= 1.4, 'headroom raised from 1.25 to cover evening winter heating: got ' + FLOOR_HEADROOM);
+  // The bump must actually raise the reserve vs the old 1.25 for the same inputs.
+  const now = computeReserveFloorPct({ minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.5, isManualFloor: false });
+  const old = computeReserveFloorPct({ minuteOfDay: 18 * 60, stopMinuteOfDay: 23 * 60 + 30, measuredRate: 0.5, isManualFloor: false, headroom: 1.25 });
+  assert(now > old, 'new default headroom reserves more than the old 1.25: ' + now + ' vs ' + old);
 });
 
 // ═════════════════════════════════════════════════════════════════════════════
